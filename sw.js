@@ -1,5 +1,5 @@
 // Keeps the app itself on the phone so it opens with no signal. Notes live in the page's own storage, not here.
-const CACHE = 'sticky-v1';
+const CACHE = 'sticky-v2';
 const FILES = ['./', './index.html', './app.js', './manifest.json', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(

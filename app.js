@@ -96,7 +96,7 @@ async function sync() {
     save(); render();
     await syncPics();
   } catch (e) {
-    problem = !e.answered ? 'net' : e.message === 'key' ? 'Kunci tak sah. Imbas semula QR di PC.' : e.message === 'busy' ? 'net' : 'Google: ' + e.message;
+    problem = !e.answered ? (e.name === 'AbortError' ? 'busy' : 'net') : e.message === 'key' ? 'Kunci tak sah. Imbas semula QR di PC.' : e.message === 'busy' ? 'busy' : 'Google: ' + e.message;
   }
   busy = false; paint();
   if (again) { again = false; syncSoon(500); }
@@ -130,6 +130,7 @@ function paint() {
   else {
     b.textContent = busy ? '' : 'Sync';
     if (!navigator.onLine || problem === 'net') t = 'Offline' + (wait ? queue : ', nota selamat dalam phone');
+    else if (problem === 'busy') t = 'Google sibuk, akan cuba lagi' + queue;
     else if (problem) { t = problem; warn = true; }
     else if (busy) t = 'Sedang sync...';
     else t = (S.last ? 'Sync ' + stamp(new Date(S.last)).slice(day(new Date(S.last)) === day() ? 11 : 0) : 'Belum sync') + queue;
@@ -357,7 +358,7 @@ $('full').onclick = () => openEdit(null);
 let tt = 0;
 function toast(t) { $('toast').textContent = t; $('toast').hidden = false; clearTimeout(tt); tt = setTimeout(() => $('toast').hidden = true, 3000); }
 for (const id of ['menu', 'view']) $(id).onclick = e => { if (e.target === $(id) || id === 'view') $(id).hidden = true; };
-$('status').onclick = () => { if (!S.link || (problem && problem !== 'net')) linkMenu(problem && problem !== 'net' ? problem : ''); else sync(); };
+$('status').onclick = () => { if (!S.link || (problem && !['net', 'busy'].includes(problem))) linkMenu(S.link ? problem : ''); else sync(); };
 addEventListener('online', () => { problem = ''; sync(); });
 addEventListener('offline', paint);
 // The browser tab and the installed app share one storage: follow the other one's changes.
