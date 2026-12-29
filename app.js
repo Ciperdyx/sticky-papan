@@ -1,0 +1,381 @@
+'use strict';
+const BOXES = [['idea', 'IDEA', '#F5C542'], ['do', 'DO', '#F4808A'], ['plan', 'PLAN', '#6FB5F5'], ['delegate', 'DELEGATE', '#C3A0F5'], ['deleted', 'DELETED', '#A9B5C0'], ['done', 'DONE', '#5CCF98']];
+const DO_LIMIT = 3, KEEP_DAYS = 7;
+const URLS = /(https?:\/\/|www\.)[^\s<>"]+/gi;
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const pad = n => String(n).padStart(2, '0');
+const day = (d = new Date()) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+const stamp = (d = new Date()) => day(d) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+const parseDay = s => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const newId = () => [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
+
+// ---- storage: notes in localStorage, pictures in IndexedDB ----
+let S = { link: null, since: 0, server: [], last: 0, notes: [] };
+try { S = Object.assign(S, JSON.parse(localStorage.getItem('sticky') || '{}')); } catch (e) { localStorage.setItem('sticky-rosak', localStorage.getItem('sticky')); }
+function save() {
+  try { localStorage.setItem('sticky', JSON.stringify(S)); return true; }
+  catch (e) { toast('Storan phone penuh. Nota ini belum disimpan.'); return false; }
+}
+const db = new Promise((ok, no) => {
+  const r = indexedDB.open('sticky', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('img');
+  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+});
+const idb = (mode, f) => db.then(d => new Promise((ok, no) => { const t = d.transaction('img', mode), r = f(t.objectStore('img')); t.oncomplete = () => ok(r.result); t.onerror = t.onabort = () => no(t.error); }));
+const urls = new Map();
+async function picUrl(name) {
+  if (urls.has(name)) return urls.get(name);
+  const v = await idb('readonly', s => s.get(name)).catch(() => null);
+  if (!v) return null;
+  const u = URL.createObjectURL(new Blob([v.bytes], { type: v.mime }));
+  urls.set(name, u);
+  return u;
+}
+
+// ---- notes ----
+const live = () => S.notes.filter(n => !n.gone);
+const inBox = b => live().filter(n => n.box === b).sort(b === 'done' ? (x, y) => (y.doneAt || '').localeCompare(x.doneAt || '') : (x, y) => x.pos - y.pos);
+const find = id => S.notes.find(n => n.id === id);
+const heading = n => (n.title || '').trim() || (n.body || '').split('\n').map(s => s.trim()).find(Boolean) || (n.images.length ? 'Gambar' : 'Nota');
+const links = t => [...new Set((t.match(URLS) || []).map(u => u.replace(/[.,);!?]+$/, '')))];
+function touch(n) { n.updatedAt = Math.max(Date.now(), (n.updatedAt || 0) + 1); }
+function changed(n) { touch(n); save(); render(); syncSoon(); }
+const topPos = b => { const l = live().filter(n => n.box === b); return l.length ? Math.min(...l.map(n => n.pos)) - 1 : 0; };
+const endPos = b => { const l = live().filter(n => n.box === b); return l.length ? Math.max(...l.map(n => n.pos)) + 1 : 0; };
+function make(title, body) {
+  const n = { id: newId(), title, body, images: [], box: 'idea', due: null, doneAt: null, deletedAt: null, pomo: 0, pos: topPos('idea'), gone: false, updatedAt: 0, sent: 0 };
+  touch(n); S.notes.push(n); return n;
+}
+function move(n, box) {
+  if (box === n.box) return true;
+  if (box === 'do' && inBox('do').length >= DO_LIMIT) { toast('DO dah penuh (' + DO_LIMIT + '). Siapkan atau alih satu dulu.'); return false; }
+  n.pos = endPos(box);
+  n.doneAt = box === 'done' ? stamp() : null;
+  n.deletedAt = box === 'deleted' ? stamp() : null;
+  n.box = box;
+  changed(n);
+  return true;
+}
+function erase(n) { Object.assign(n, { gone: true, title: '', body: '', images: [] }); changed(n); }
+
+// ---- sync ----
+let busy = false, again = false, timer = 0, problem = '';
+const dirty = () => S.notes.filter(n => n.updatedAt !== n.sent);
+function syncSoon(ms = 1500) { clearTimeout(timer); timer = setTimeout(sync, ms); }
+async function call(body) {
+  const c = new AbortController(), t = setTimeout(() => c.abort(), 40000);
+  try {
+    // A plain text body keeps this a simple request, which Apps Script can answer.
+    const r = await fetch(S.link.url, { method: 'POST', body: JSON.stringify(Object.assign({ key: S.link.key }, body)), signal: c.signal, credentials: 'omit' });
+    const o = await r.json();
+    if (o.error) throw Object.assign(new Error(o.error), { answered: true });
+    return o;
+  } finally { clearTimeout(t); }
+}
+async function sync() {
+  if (!S.link) return;
+  if (busy) { again = true; return; }
+  busy = true; paint();
+  try {
+    const out = dirty().map(n => { const c = Object.assign({}, n); delete c.sent; return c; });
+    const r = await call({ op: 'sync', since: S.since, notes: out });
+    if (r.rev < S.since) { S.since = 0; S.server = []; S.notes.forEach(n => n.sent = 0); again = true; } // the sheet was replaced: send everything again
+    else {
+      for (const c of out) { const n = find(c.id); if (n) n.sent = c.updatedAt; }
+      for (const c of r.notes || []) {
+        const n = find(c.id);
+        if (!n) S.notes.push(Object.assign(c, { images: c.images || [], sent: c.updatedAt }));
+        else if (c.updatedAt > n.updatedAt) Object.assign(n, c, { images: c.images || [], sent: c.updatedAt });
+      }
+      S.notes = S.notes.filter(n => !n.gone || n.updatedAt !== n.sent);
+      if (r.images) S.server = r.images;
+      S.since = r.rev; S.last = Date.now();
+    }
+    problem = '';
+    save(); render();
+    await syncPics();
+  } catch (e) {
+    problem = !e.answered ? 'net' : e.message === 'key' ? 'Kunci tak sah. Imbas semula QR di PC.' : e.message === 'busy' ? 'net' : 'Google: ' + e.message;
+  }
+  busy = false; paint();
+  if (again) { again = false; syncSoon(500); }
+}
+async function syncPics() {
+  const used = new Set(live().flatMap(n => n.images)), have = new Set(await idb('readonly', s => s.getAllKeys())), there = new Set(S.server);
+  let got = false;
+  for (const name of used) {
+    if (have.has(name) && !there.has(name)) {
+      const v = await idb('readonly', s => s.get(name));
+      await call({ op: 'put', name, mime: v.mime, data: toB64(v.bytes) });
+      S.server.push(name); save();
+    } else if (!have.has(name) && there.has(name)) {
+      const r = await call({ op: 'get', name }).catch(e => { if (e.message === 'missing') return null; throw e; });
+      if (!r) continue;
+      await idb('readwrite', s => s.put({ mime: r.mime, bytes: Uint8Array.from(atob(r.data), c => c.charCodeAt(0)).buffer }, name));
+      got = true;
+    }
+  }
+  const editing = cur ? cur.images : [];
+  for (const name of have) if (!used.has(name) && !editing.includes(name)) { await idb('readwrite', s => s.delete(name)); urls.delete(name); }
+  if (got) { render(); if (cur) paintPics(); }
+}
+function toB64(buf) { const b = new Uint8Array(buf); let s = ''; for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode(...b.subarray(i, i + 32768)); return btoa(s); }
+
+function paint() {
+  const [a, b] = $('status').children, wait = dirty().length;
+  const queue = wait ? ', ' + wait + ' nota menunggu' : '';
+  let t, warn = false;
+  if (!S.link) { t = 'Belum disambung ke PC'; warn = true; b.textContent = 'Sambung'; }
+  else {
+    b.textContent = busy ? '' : 'Sync';
+    if (!navigator.onLine || problem === 'net') t = 'Offline' + (wait ? queue : ', nota selamat dalam phone');
+    else if (problem) { t = problem; warn = true; }
+    else if (busy) t = 'Sedang sync...';
+    else t = (S.last ? 'Sync ' + stamp(new Date(S.last)).slice(day(new Date(S.last)) === day() ? 11 : 0) : 'Belum sync') + queue;
+  }
+  a.textContent = t; $('status').classList.toggle('warn', warn);
+}
+
+// ---- board ----
+let tab = 'idea';
+function dueText(s) {
+  const n = Math.round((parseDay(s) - parseDay(day())) / 864e5);
+  if (n < 0) return 'Lewat ' + -n + ' hari';
+  if (n < 2) return n ? 'Esok' : 'Hari ini';
+  const d = parseDay(s);
+  return d.getDate() + ' ' + ['Jan', 'Feb', 'Mac', 'Apr', 'Mei', 'Jun', 'Jul', 'Ogos', 'Sep', 'Okt', 'Nov', 'Dis'][d.getMonth()];
+}
+function linkTag(u) {
+  const a = el('a', 'tag link');
+  try { const x = new URL(/^www\./i.test(u) ? 'https://' + u : u); if (!/^https?:$/.test(x.protocol)) return null; a.href = x.href; a.textContent = x.hostname.replace(/^www\./, ''); } catch (e) { return null; }
+  a.target = '_blank'; a.rel = 'noopener noreferrer';
+  a.onclick = e => e.stopPropagation();
+  return a;
+}
+function picture(name, big) {
+  const holder = el('i');
+  picUrl(name).then(u => { if (!u) return; const i = el('img'); i.src = u; i.alt = 'Gambar nota'; if (big) i.onclick = () => { $('view').firstElementChild.src = u; $('view').hidden = false; }; holder.replaceWith(i); });
+  return holder;
+}
+function render() {
+  $('tabs').replaceChildren(...BOXES.map(([k, name, c]) => {
+    const n = inBox(k).length, b = el('button', '', name);
+    b.type = 'button'; b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', k === tab); b.style.setProperty('--c', c);
+    if (k === 'do' || n) b.append(el('span', '', k === 'do' ? n + '/' + DO_LIMIT : n));
+    b.onclick = () => { tab = k; render(); $('list').scrollTop = 0; };
+    return b;
+  }));
+  const notes = inBox(tab);
+  const empty = { idea: 'Taip idea di bawah. Ia disimpan walaupun tiada line.', do: 'Tiada tugas urgent.', plan: 'Tiada rancangan.', delegate: 'Tiada tugas untuk diserah.', deleted: 'Kosong. Nota di sini dipadam selepas ' + KEEP_DAYS + ' hari.', done: 'Belum ada yang siap.' }[tab];
+  $('list').replaceChildren(...(notes.length ? notes.map(card) : [el('p', 'empty', empty)]));
+  paint();
+}
+function card(n) {
+  const quiet = n.box === 'done' || n.box === 'deleted', late = !quiet && n.due && n.due < day();
+  const c = el('div', 'card' + (quiet ? ' quiet' : '') + (n.box === 'done' ? ' done' : '') + (late && n.box === 'do' ? ' late' : ''));
+  if (!quiet) {
+    const t = el('button', 'tick'); t.type = 'button'; t.setAttribute('aria-label', 'Tanda siap: ' + heading(n)); t.append(el('i'));
+    t.onclick = () => { if (move(n, 'done')) toast('Siap: ' + heading(n)); };
+    c.append(t);
+  }
+  const m = el('div', 'main'); m.tabIndex = 0; m.setAttribute('role', 'button');
+  m.onclick = () => openEdit(n);
+  m.onkeydown = e => { if (e.key === 'Enter' && e.target === m) openEdit(n); };
+  m.append(el('b', '', heading(n)));
+  if (n.box === 'deleted' && n.deletedAt) {
+    const left = Math.ceil((new Date(n.deletedAt.replace(' ', 'T')).getTime() + KEEP_DAYS * 864e5 - Date.now()) / 864e5);
+    m.append(el('small', '', 'Padam dalam ' + Math.max(1, left) + ' hari'));
+  } else if (n.box === 'done' && n.doneAt) m.append(el('small', '', dueText(n.doneAt.slice(0, 10)).replace(/^Lewat (\d+) hari$/, '$1 hari lepas')));
+  if (!quiet) {
+    let lines = (n.body || '').split('\n').map(s => s.trim()).filter(s => s.replace(URLS, '').replace(/[•\s]/g, ''));
+    if (!(n.title || '').trim()) lines = lines.slice(1);
+    if (lines.length) m.append(el('small', '', lines.slice(0, 4).join('\n')));
+    if (n.images.length) { const p = el('div', 'pics'); n.images.slice(0, 4).forEach(i => p.append(picture(i))); m.append(p); }
+    if (n.due) m.append(el('span', 'tag' + (late ? ' red' : ''), dueText(n.due)));
+    if (n.pomo) m.append(el('span', 'tag', 'Fokus ' + n.pomo + 'x'));
+    links(n.body || '').slice(0, 3).forEach(u => { const a = linkTag(u); if (a) m.append(a); });
+  }
+  const mv = el('button', 'move', '⋮'); mv.type = 'button'; mv.setAttribute('aria-label', 'Alih: ' + heading(n)); mv.onclick = () => moveMenu(n);
+  c.append(m, mv);
+  return c;
+}
+
+// ---- menus ----
+function menu(title, parts) {
+  const m = $('menu').firstElementChild;
+  m.setAttribute('aria-label', title);
+  const close = el('button', 'plain', 'Tutup'); close.type = 'button'; close.onclick = () => $('menu').hidden = true;
+  m.replaceChildren(el('h2', '', title), ...parts, close);
+  $('menu').hidden = false;
+}
+function item(text, f, color, off) { const b = el('button', '', text); b.type = 'button'; if (color) b.style.setProperty('--c', color); b.disabled = !!off; b.onclick = () => { $('menu').hidden = true; f(); }; return b; }
+function moveMenu(n) {
+  const full = inBox('do').length >= DO_LIMIT;
+  const parts = BOXES.filter(b => b[0] !== n.box).map(([k, name, c]) => item(k === 'do' && full ? 'DO (penuh)' : name, () => { if (move(n, k)) { toast('Alih ke ' + name); if (cur) closeEdit(); } }, c, k === 'do' && full));
+  if (n.box === 'deleted' || n.box === 'done') {
+    const b = item('Padam kekal', () => menu('Padam "' + heading(n) + '" selama-lamanya?', [el('p', '', 'Nota ini hilang dari phone dan PC, dan tak boleh dipulihkan.'), item('Ya, padam kekal', () => { if (cur) closeEdit(); erase(n); }, '#FF9A9F')]), '#FF9A9F');
+    parts.push(b);
+  }
+  menu('Alih "' + heading(n).slice(0, 60) + '"', parts);
+}
+function linkMenu(msg) {
+  const t = el('textarea'); t.placeholder = 'Tampal kod sambungan di sini'; t.setAttribute('aria-label', 'Kod sambungan'); t.autocapitalize = 'off'; t.spellcheck = false;
+  const parts = [el('p', '', msg || 'Di PC: klik kanan ikon Sticky di tray, pilih "Sambung phone", kemudian imbas QR dengan kamera phone. Kalau app ini dah ada di skrin utama, tekan "Salin kod" di PC atau dalam Safari dan tampal di sini.'), t];
+  const ok = el('button', '', 'Sambung'); ok.type = 'button'; ok.style.setProperty('--c', '#F5C542');
+  ok.onclick = () => { if (pair(t.value)) { $('menu').hidden = true; } else toast('Kod tak sah.'); };
+  parts.push(ok);
+  if (S.link) parts.push(item('Salin kod sambungan', () => navigator.clipboard.writeText(code()).then(() => toast('Kod disalin.'), () => toast('Tak dapat salin.'))));
+  menu('Sambung ke PC', parts);
+}
+
+// ---- pairing: "<Apps Script deployment id>.<key>", carried after # so it is never sent to the web host ----
+const LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname);
+function code() { return S.link.code; }
+function pair(text) {
+  const m = /(?:#k=|^)([A-Za-z0-9_-]{20,120})\.([A-Za-z0-9]{32})$/.exec(text.trim());
+  if (!m) return false;
+  const c = m[1] + '.' + m[2];
+  if (S.link && S.link.code === c) return true;
+  S.link = { code: c, key: m[2], url: LOCAL ? location.origin + '/exec' : 'https://script.google.com/macros/s/' + m[1] + '/exec' };
+  S.since = 0; S.server = []; S.notes.forEach(n => n.sent = 0);
+  save(); toast('Disambung. Sedang sync...'); sync();
+  return true;
+}
+
+// ---- editor: every keystroke is saved, so nothing is lost if the phone closes the app ----
+let cur = null, isNew = false;
+function openEdit(n) {
+  isNew = !n;
+  cur = n || { id: null, title: '', body: '', images: [], due: null };
+  $('ehead').textContent = isNew ? 'Nota baru' : BOXES.find(b => b[0] === n.box)[1];
+  $('et').value = cur.title || ''; $('eb').value = cur.body || ''; $('ed').value = cur.due || '';
+  $('emove').hidden = isNew;
+  paintPics(); paintLinks();
+  $('edit').hidden = false;
+  history.pushState({ edit: 1 }, '');
+  if (isNew) $('et').focus();
+}
+function store() {
+  if (!cur) return;
+  const v = { title: $('et').value.trim(), body: $('eb').value, due: $('ed').value || null };
+  if (!cur.id) {
+    if (!v.title && !v.body.trim() && !cur.images.length) return;
+    const pics = cur.images;
+    cur = make('', ''); cur.images = pics;
+    $('emove').hidden = false;
+  }
+  Object.assign(cur, v);
+  changed(cur);
+}
+function closeEdit(fromBack) {
+  if (!cur) return;
+  const n = cur; cur = null;
+  $('edit').hidden = true;
+  if (n.id) {
+    if (!n.title && !(n.body || '').trim() && !n.images.length) erase(n);
+    else { n.body = n.body.trimEnd(); if (isNew) { tab = n.box; toast('Masuk ke ' + BOXES.find(b => b[0] === n.box)[1] + '.'); } save(); render(); }
+  }
+  if (!fromBack && history.state && history.state.edit) history.back();
+}
+window.addEventListener('popstate', () => closeEdit(true));
+function paintLinks() { $('elinks').replaceChildren(...links($('eb').value).map(linkTag).filter(Boolean)); }
+function paintPics() {
+  const box = $('epics'); box.hidden = !cur.images.length; box.classList.add('pics');
+  box.replaceChildren(...cur.images.map(name => {
+    const d = el('div'), x = el('button', '', '×'); x.type = 'button'; x.setAttribute('aria-label', 'Buang gambar');
+    x.onclick = () => { cur.images = cur.images.filter(i => i !== name); paintPics(); store(); };
+    d.append(picture(name, true), x); return d;
+  }));
+}
+// Shrinks a photo before storing it, so it fits the sheet and syncs on a weak signal.
+async function shrink(file) {
+  const u = URL.createObjectURL(file), img = new Image();
+  try {
+    img.src = u; await img.decode();
+    const k = Math.min(1, 1280 / Math.max(img.naturalWidth, img.naturalHeight)), c = el('canvas');
+    c.width = Math.max(1, Math.round(img.naturalWidth * k)); c.height = Math.max(1, Math.round(img.naturalHeight * k));
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+    const b = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.78));
+    return await b.arrayBuffer();
+  } finally { URL.revokeObjectURL(u); }
+}
+$('efile').onchange = async e => {
+  const files = [...e.target.files], target = cur; e.target.value = '';
+  for (const f of files) {
+    try {
+      const bytes = await shrink(f), name = newId() + '.jpg';
+      await idb('readwrite', s => s.put({ mime: 'image/jpeg', bytes }, name));
+      if (cur !== target && !(cur && cur.id)) return;
+      cur.images = [...cur.images, name];
+      store(); paintPics();
+    } catch (x) { toast('Gambar tak dapat disimpan.'); }
+  }
+};
+$('et').oninput = store; $('ed').onchange = store;
+$('eb').oninput = () => { store(); paintLinks(); };
+$('et').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('eb').focus(); } };
+$('eok').onclick = () => closeEdit();
+$('emove').onclick = () => moveMenu(cur);
+document.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { const d = new Date(); d.setDate(d.getDate() + Number(b.dataset.d)); $('ed').value = b.dataset.d === '' ? '' : day(d); store(); });
+function lineAt(t) { const s = t.value.lastIndexOf('\n', t.selectionStart - 1) + 1, e = t.value.indexOf('\n', s); return [s, t.value.slice(s, e < 0 ? undefined : e)]; }
+$('epoint').onclick = () => {
+  const t = $('eb'), c = t.selectionStart, [s, line] = lineAt(t), on = line.startsWith('• ');
+  t.setRangeText(on ? '' : '• ', s, on ? s + 2 : s); t.focus();
+  t.selectionStart = t.selectionEnd = Math.max(s, c + (on ? -2 : 2)); store();
+};
+$('eb').addEventListener('beforeinput', e => {
+  if (e.inputType !== 'insertLineBreak' && e.inputType !== 'insertParagraph') return;
+  const t = $('eb'), [s, line] = lineAt(t);
+  if (!line.startsWith('• ') || t.selectionStart !== t.selectionEnd || t.selectionStart < s + 2) return;
+  e.preventDefault();
+  if (line.trim() === '•') t.setRangeText('', s, s + line.length, 'end'); else t.setRangeText('\n• ', t.selectionStart, t.selectionEnd, 'end');
+  store();
+});
+
+// ---- quick capture ----
+const qt = $('qt');
+const grow = () => { qt.style.height = '46px'; qt.style.height = Math.min(140, qt.scrollHeight) + 'px'; };
+qt.value = localStorage.getItem('sticky-draf') || '';
+qt.oninput = () => { try { localStorage.setItem('sticky-draf', qt.value); } catch (e) { } grow(); };
+$('quick').onsubmit = e => {
+  e.preventDefault();
+  const t = qt.value.trim();
+  if (!t) { qt.focus(); return; }
+  const i = t.indexOf('\n');
+  let title = i < 0 ? t : t.slice(0, i).trim(), body = i < 0 ? '' : t.slice(i + 1).trim();
+  if (!body && !title.replace(URLS, '').trim()) { body = title; title = ''; }
+  const n = make(title, body);
+  if (!save()) { S.notes = S.notes.filter(x => x !== n); return; }
+  qt.value = ''; localStorage.removeItem('sticky-draf'); grow();
+  tab = 'idea'; render(); $('list').scrollTop = 0; syncSoon();
+  toast(navigator.onLine || !S.link ? 'Masuk ke IDEA.' : 'Disimpan dalam phone. Sync bila ada line.');
+};
+$('full').onclick = () => openEdit(null);
+
+// ---- the rest ----
+let tt = 0;
+function toast(t) { $('toast').textContent = t; $('toast').hidden = false; clearTimeout(tt); tt = setTimeout(() => $('toast').hidden = true, 3000); }
+for (const id of ['menu', 'view']) $(id).onclick = e => { if (e.target === $(id) || id === 'view') $(id).hidden = true; };
+$('status').onclick = () => { if (!S.link || (problem && problem !== 'net')) linkMenu(problem && problem !== 'net' ? problem : ''); else sync(); };
+addEventListener('online', () => { problem = ''; sync(); });
+addEventListener('offline', paint);
+// The browser tab and the installed app share one storage: follow the other one's changes.
+addEventListener('storage', e => { if (e.key === 'sticky' && e.newValue && !cur) { S = Object.assign(S, JSON.parse(e.newValue)); render(); } });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { render(); sync(); } else if (dirty().length) sync(); });
+setInterval(() => { if (document.visibilityState === 'visible' && navigator.onLine) sync(); }, 25000);
+
+const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+if (ios) { /* no manifest: the home screen icon then keeps this address, and with it the pairing code */ }
+else { const m = el('link'); m.rel = 'manifest'; m.href = 'manifest.json'; document.head.append(m); }
+render(); grow();
+const first = !S.link;
+if (location.hash.startsWith('#k=')) {
+  pair(location.hash);
+  if (!ios) history.replaceState(null, '', location.pathname);
+  if (first && !installed) menu('Simpan ke skrin utama', [el('p', '', ios ? 'Tekan butang Share di Safari, kemudian "Add to Home Screen". Selepas itu buka Sticky dari skrin utama.' : 'Buka menu ⋮ di Chrome, kemudian "Add to Home screen" atau "Install app". Selepas itu buka Sticky dari skrin utama.'), el('p', '', 'App kemudian boleh dibuka walaupun tiada line.')]);
+} else if (first) linkMenu();
+sync();
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => toast('Mod offline tak dapat dihidupkan.'));
