@@ -160,6 +160,11 @@ function paint() {
     else t = (S.last ? 'Sync ' + stamp(new Date(S.last)).slice(day(new Date(S.last)) === day() ? 11 : 0) : 'Belum sync') + queue;
   }
   a.textContent = t; $('status').classList.toggle('warn', warn);
+  // The line only takes space when there is something to know; otherwise the green dot says it.
+  const calm = S.link && navigator.onLine && !problem;
+  $('status').hidden = calm;
+  $('sync').dataset.s = warn ? 'bad' : busy ? 'busy' : calm && !wait ? 'ok' : 'wait';
+  $('sync').setAttribute('aria-label', 'Sync. ' + t);
 }
 
 // ---- board ----
@@ -188,6 +193,11 @@ function picture(name, big) {
   picUrl(name).then(u => { if (!u) return; const i = el('img'); i.src = u; i.alt = 'Gambar nota'; if (big) i.onclick = () => { $('view').firstElementChild.src = u; $('view').hidden = false; }; holder.replaceWith(i); });
   return holder;
 }
+function dots() {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('aria-hidden', 'true'); p.setAttribute('d', 'M12 5.5v.01M12 12v.01M12 18.5v.01'); p.setAttribute('stroke-width', '3');
+  s.append(p); return s;
+}
 function render() {
   if (!boxes().some(b => b[0] === tab)) tab = area + 'idea';
   $('areas').replaceChildren(...AREAS.map(([a, name, c]) => {
@@ -196,6 +206,7 @@ function render() {
     return b;
   }));
   const own = panels().find(p => p.id === tab);
+  const keep = $('tabs').scrollLeft;
   $('tabs').replaceChildren(...boxes().map(([k, name, c]) => {
     const n = inBox(k).length, b = el('button', '', name);
     b.type = 'button'; if (k === TARGET) b.className = 'target'; b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', k === tab); b.style.setProperty('--c', c);
@@ -206,16 +217,24 @@ function render() {
   const add = el('button', 'add', '+ Panel'); add.type = 'button'; add.onclick = () => panelMenu(null); $('tabs').append(add);
   $('tabs').lastChild.hidden = panels().filter(p => p.id !== TARGET).length >= PANEL_LIMIT;
   qt.placeholder = tab === TARGET ? 'Target baru...' : own ? 'Tambah ke ' + own.title + '...' : 'Catat idea...';
-  const notes = inBox(tab);
+  const now = $('tabs').querySelector('[aria-selected=true]'), row = $('tabs');
+  row.scrollLeft = keep;
+  if (now.offsetLeft < row.scrollLeft + 16 || now.offsetLeft + now.offsetWidth > row.scrollLeft + row.clientWidth - 16) row.scrollLeft = now.offsetLeft - 48;
+  const notes = inBox(tab), [, name, color] = boxes().find(b => b[0] === tab);
+  const about = { idea: 'Tulis dulu, susun kemudian', do: 'Urgent, paling banyak ' + DO_LIMIT, plan: 'Penting, tak urgent', delegate: 'Serah pada orang', deleted: 'Dipadam selepas ' + KEEP_DAYS + ' hari', done: 'Yang dah siap' }[kind(tab)] || (tab === TARGET ? 'Tengok setiap hari' : '');
+  const head = el('header'), h = el('h1', '', name); h.style.setProperty('--c', color);
+  if (about) h.append(el('small', '', about));
+  head.append(h);
+  if (own) { const b = el('button'); b.type = 'button'; b.append(dots()); b.setAttribute('aria-label', 'Tukar nama, warna atau padam panel'); b.onclick = () => panelMenu(own); head.append(b); }
   const empty = { idea: 'Taip idea di bawah. Ia disimpan walaupun tiada line.', do: 'Tiada tugas urgent.', plan: 'Tiada rancangan.', delegate: 'Tiada tugas untuk diserah.', deleted: 'Kosong. Nota di sini dipadam selepas ' + KEEP_DAYS + ' hari.', done: 'Belum ada yang siap.' }[kind(tab)] || 'Kosong. Taip di bawah untuk tambah.';
-  $('list').replaceChildren(...(notes.length ? notes.map(card) : [el('p', 'empty', empty)]));
-  if (own) { const b = el('button', 'manage', 'Tukar nama, warna atau padam panel'); b.type = 'button'; b.onclick = () => panelMenu(own); $('list').append(b); }
+  $('list').replaceChildren(head, ...(notes.length ? notes.map(card) : [el('p', 'empty', empty)]));
   if (ANDROID && kind(tab) === 'idea' && S.link) { const b = el('button', 'manage', 'Widget skrin utama'); b.type = 'button'; b.onclick = widgetMenu; $('list').append(b); }
   paint();
 }
 function card(n) {
   const at = kind(n.box), quiet = at === 'done' || at === 'deleted', late = !quiet && n.due && n.due < day();
   const c = el('div', 'card' + (quiet ? ' quiet' : '') + (at === 'done' ? ' done' : '') + (late && at === 'do' ? ' late' : '') + (n.box === TARGET ? ' big' : ''));
+  c.style.setProperty('--c', boxes(areaOf(boxOf(n))).find(b => b[0] === boxOf(n))[2]);
   if (!quiet) {
     const t = el('button', 'tick'); t.type = 'button'; t.setAttribute('aria-label', 'Tanda siap: ' + heading(n)); t.append(el('i'));
     t.onclick = () => { if (move(n, areaOf(boxOf(n)) + 'done')) toast('Siap: ' + heading(n)); };
@@ -238,7 +257,7 @@ function card(n) {
     if (n.pomo) m.append(el('span', 'tag', 'Fokus ' + n.pomo + 'x'));
     links(n.body || '').slice(0, 3).forEach(u => { const a = linkTag(u); if (a) m.append(a); });
   }
-  const mv = el('button', 'move', '⋮'); mv.type = 'button'; mv.setAttribute('aria-label', 'Alih: ' + heading(n)); mv.onclick = () => moveMenu(n);
+  const mv = el('button', 'move'); mv.append(dots()); mv.type = 'button'; mv.setAttribute('aria-label', 'Alih: ' + heading(n)); mv.onclick = () => moveMenu(n);
   c.append(m, mv);
   return c;
 }
@@ -254,7 +273,8 @@ function menu(title, parts) {
 function item(text, f, color, off) { const b = el('button', '', text); b.type = 'button'; if (color) b.style.setProperty('--c', color); b.disabled = !!off; b.onclick = () => { $('menu').hidden = true; f(); }; return b; }
 function moveMenu(n, to = areaOf(boxOf(n))) {
   const full = inBox(to + 'do').length >= DO_LIMIT, other = to ? '' : 'p';
-  const parts = boxes(to).filter(b => b[0] !== boxOf(n)).map(([k, name, c]) => item(kind(k) === 'do' && full ? 'DO (penuh)' : name, () => { if (move(n, k)) { toast('Alih ke ' + name + ' ' + areaName(to) + '.'); if (cur) closeEdit(); } }, c, kind(k) === 'do' && full));
+  const grid = el('div', 'grid'), parts = [grid];
+  grid.append(...boxes(to).filter(b => b[0] !== boxOf(n)).map(([k, name, c]) => item(kind(k) === 'do' && full ? 'DO (penuh)' : name, () => { if (move(n, k)) { toast('Alih ke ' + name + ' ' + areaName(to) + '.'); if (cur) closeEdit(); } }, c, kind(k) === 'do' && full)));
   parts.push(item('Kotak dalam ' + areaName(other) + '...', () => moveMenu(n, other), AREAS.find(a => a[0] === other)[2]));
   if (['deleted', 'done'].includes(kind(n.box))) {
     const b = item('Padam kekal', () => menu('Padam "' + heading(n) + '" selama-lamanya?', [el('p', '', 'Nota ini hilang dari phone dan PC, dan tak boleh dipulihkan.'), item('Ya, padam kekal', () => { if (cur) closeEdit(); erase(n); }, '#FF9A9F')]), '#FF9A9F');
@@ -424,7 +444,7 @@ $('eb').addEventListener('beforeinput', e => {
 
 // ---- quick capture ----
 const qt = $('qt');
-const grow = () => { qt.style.height = '46px'; qt.style.height = Math.min(140, qt.scrollHeight) + 'px'; };
+const grow = () => { qt.style.height = '48px'; qt.style.height = Math.min(140, qt.scrollHeight + 2) + 'px'; };
 qt.value = localStorage.getItem('sticky-draf') || '';
 qt.oninput = () => { try { localStorage.setItem('sticky-draf', qt.value); } catch (e) { } grow(); };
 $('quick').onsubmit = e => {
@@ -446,6 +466,7 @@ $('full').onclick = () => openEdit(null);
 let tt = 0;
 function toast(t) { $('toast').textContent = t; $('toast').hidden = false; clearTimeout(tt); tt = setTimeout(() => $('toast').hidden = true, 3000); }
 for (const id of ['menu', 'view']) $(id).onclick = e => { if (e.target === $(id) || id === 'view') $(id).hidden = true; };
+$('sync').onclick = () => { $('status').click(); if (S.link && !problem) toast($('status').firstChild.textContent); };
 $('status').onclick = () => { if (!S.link || (problem && !['net', 'busy'].includes(problem))) linkMenu(S.link ? problem : ''); else sync(); };
 addEventListener('online', () => { problem = ''; sync(); });
 addEventListener('offline', paint);
