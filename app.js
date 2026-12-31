@@ -1,5 +1,10 @@
 'use strict';
 const FIXED = [['idea', 'IDEA', '#F5C542'], ['do', 'DO', '#F4808A'], ['plan', 'PLAN', '#6FB5F5'], ['delegate', 'DELEGATE', '#C3A0F5'], ['deleted', 'DELETED', '#A9B5C0'], ['done', 'DONE', '#5CCF98']];
+// PERSONAL has the same boxes with a "p" in front of the key; the plain keys, used before areas existed, are BISNES.
+// A panel in PERSONAL has " p" after its colour.
+const AREAS = [['', 'BISNES', '#FF9F5A'], ['p', 'PERSONAL', '#4FC3D9']];
+const ALL = AREAS.flatMap(a => FIXED.map(b => a[0] + b[0]));
+const kind = k => FIXED.some(b => b[0] === k) ? k : ALL.includes(k) ? k.slice(1) : 'own';
 const PANEL_COLORS = [['#FF9F5A', 'Oren'], ['#F5C542', 'Kuning'], ['#5CCF98', 'Hijau'], ['#4FC3D9', 'Biru laut'], ['#6FB5F5', 'Biru'], ['#C3A0F5', 'Ungu'], ['#F07AB4', 'Merah jambu'], ['#F4808A', 'Merah']];
 const DO_LIMIT = 3, KEEP_DAYS = 7, PANEL_LIMIT = 8;
 const URLS = /(https?:\/\/|www\.)[^\s<>"]+/gi;
@@ -37,12 +42,22 @@ async function picUrl(name) {
 // ---- notes ----
 const live = () => S.notes.filter(n => !n.gone && n.box !== 'panel');
 // The user's own panels are records with box "panel" (title = name, body = colour), so they sync like notes.
-const panels = () => S.notes.filter(n => !n.gone && n.box === 'panel').sort((x, y) => x.pos - y.pos || (x.id < y.id ? -1 : 1));
-const boxes = () => [...FIXED.slice(0, 4), ...panels().map(p => [p.id, p.title, /^#[0-9a-f]{6}$/i.test(p.body) ? p.body : PANEL_COLORS[0][0]]), ...FIXED.slice(4)];
+let area = localStorage.getItem('sticky-kawasan') === 'p' ? 'p' : '';
+const TARGET = 'target'; // the panel with this id comes first and is shown large
+const inPersonal = p => / p$/.test(p.body || '');
+const colorOf = p => (/^(#[0-9a-f]{6})( p)?$/i.exec(p.body) || [0, PANEL_COLORS[0][0]])[1];
+const areaOf = k => (kind(k) === 'own' ? S.notes.some(p => p.id === k && !p.gone && p.box === 'panel' && inPersonal(p)) : k !== kind(k)) ? 'p' : '';
+const areaName = a => AREAS.find(x => x[0] === a)[1];
+const panels = (a = area) => S.notes.filter(n => !n.gone && n.box === 'panel' && inPersonal(n) === (a === 'p')).sort((x, y) => x.pos - y.pos || (x.id < y.id ? -1 : 1));
+const boxes = (a = area) => {
+  const own = FIXED.map(([k, name, c]) => [a + k, name, c]);
+  const mine = panels(a).map(p => [p.id, p.title, colorOf(p)]), top = p => p[0] === TARGET;
+  return [...mine.filter(top), ...own.slice(0, 4), ...mine.filter(p => !top(p)), ...own.slice(4)];
+};
 // A note whose panel is gone, or has not arrived yet, shows in IDEA.
-const boxOf = n => FIXED.some(b => b[0] === n.box) || S.notes.some(p => p.id === n.box && !p.gone && p.box === 'panel') ? n.box : 'idea';
-const boxName = n => boxes().find(b => b[0] === boxOf(n))[1];
-const inBox = b => live().filter(n => boxOf(n) === b).sort(b === 'done' ? (x, y) => (y.doneAt || '').localeCompare(x.doneAt || '') : (x, y) => x.pos - y.pos);
+const boxOf = n => ALL.includes(n.box) || S.notes.some(p => p.id === n.box && !p.gone && p.box === 'panel') ? n.box : 'idea';
+const boxName = n => { const k = boxOf(n), a = areaOf(k); return boxes(a).find(b => b[0] === k)[1] + ' ' + areaName(a); };
+const inBox = b => live().filter(n => boxOf(n) === b).sort(kind(b) === 'done' ? (x, y) => (y.doneAt || '').localeCompare(x.doneAt || '') : (x, y) => x.pos - y.pos);
 const find = id => S.notes.find(n => n.id === id);
 const heading = n => (n.title || '').trim() || (n.body || '').split('\n').map(s => s.trim()).find(Boolean) || (n.images.length ? 'Gambar' : 'Nota');
 const links = t => [...new Set((t.match(URLS) || []).map(u => u.replace(/[.,);!?]+$/, '')))];
@@ -51,15 +66,17 @@ function changed(n) { touch(n); save(); render(); syncSoon(); }
 const topPos = b => { const l = inBox(b); return l.length ? Math.min(...l.map(n => n.pos)) - 1 : 0; };
 const endPos = b => { const l = inBox(b); return l.length ? Math.max(...l.map(n => n.pos)) + 1 : 0; };
 function make(title, body, box = 'idea') {
-  const n = { id: newId(), title, body, images: [], box, due: null, doneAt: null, deletedAt: null, pomo: 0, pos: topPos(box), gone: false, updatedAt: 0, sent: 0 };
+  const n = { id: newId(), title, body, images: [], box, due: null, doneAt: null, deletedAt: null, pomo: 0, pos: box === TARGET ? endPos(box) : topPos(box), gone: false, updatedAt: 0, sent: 0 };
   touch(n); S.notes.push(n); return n;
 }
 function move(n, box) {
   if (box === boxOf(n)) return true;
-  if (box === 'do' && inBox('do').length >= DO_LIMIT) { toast('DO dah penuh (' + DO_LIMIT + '). Siapkan atau alih satu dulu.'); return false; }
+  if (kind(box) === 'do' && inBox(box).length >= DO_LIMIT) { toast('DO ' + areaName(areaOf(box)) + ' dah penuh (' + DO_LIMIT + '). Siapkan atau alih satu dulu.'); return false; }
   n.pos = endPos(box);
-  n.doneAt = box === 'done' ? stamp() : null;
-  n.deletedAt = box === 'deleted' ? stamp() : null;
+  // Changing only the area keeps the original day, so DELETED still counts from when it was deleted.
+  const was = kind(n.box);
+  n.doneAt = kind(box) !== 'done' ? null : was === 'done' && n.doneAt ? n.doneAt : stamp();
+  n.deletedAt = kind(box) !== 'deleted' ? null : was === 'deleted' && n.deletedAt ? n.deletedAt : stamp();
   n.box = box;
   changed(n);
   return true;
@@ -146,7 +163,12 @@ function paint() {
 }
 
 // ---- board ----
-let tab = 'idea';
+const first = a => boxes(a)[0][0] === TARGET ? TARGET : a + 'idea'; // where an area opens
+let tab = first(area);
+function show(k) { // opens a box, and its area with it
+  area = areaOf(k); tab = k;
+  try { localStorage.setItem('sticky-kawasan', area); } catch (e) { }
+}
 function dueText(s) {
   const n = Math.round((parseDay(s) - parseDay(day())) / 864e5);
   if (n < 0) return 'Lewat ' + -n + ' hari';
@@ -167,41 +189,46 @@ function picture(name, big) {
   return holder;
 }
 function render() {
-  if (!boxes().some(b => b[0] === tab)) tab = 'idea';
+  if (!boxes().some(b => b[0] === tab)) tab = area + 'idea';
+  $('areas').replaceChildren(...AREAS.map(([a, name, c]) => {
+    const b = el('button', '', name); b.type = 'button'; b.setAttribute('aria-pressed', a === area); b.style.setProperty('--c', c);
+    b.onclick = () => { if (a === area) return; show(first(a)); render(); $('list').scrollTop = 0; };
+    return b;
+  }));
   const own = panels().find(p => p.id === tab);
   $('tabs').replaceChildren(...boxes().map(([k, name, c]) => {
     const n = inBox(k).length, b = el('button', '', name);
-    b.type = 'button'; b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', k === tab); b.style.setProperty('--c', c);
-    if (k === 'do' || n) b.append(el('span', '', k === 'do' ? n + '/' + DO_LIMIT : n));
+    b.type = 'button'; if (k === TARGET) b.className = 'target'; b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', k === tab); b.style.setProperty('--c', c);
+    if (kind(k) === 'do' || n) b.append(el('span', '', kind(k) === 'do' ? n + '/' + DO_LIMIT : n));
     b.onclick = () => { tab = k; render(); $('list').scrollTop = 0; };
     return b;
   }));
   const add = el('button', 'add', '+ Panel'); add.type = 'button'; add.onclick = () => panelMenu(null); $('tabs').append(add);
-  $('tabs').lastChild.hidden = panels().length >= PANEL_LIMIT;
-  qt.placeholder = own ? 'Tambah ke ' + own.title + '...' : 'Catat idea...';
+  $('tabs').lastChild.hidden = panels().filter(p => p.id !== TARGET).length >= PANEL_LIMIT;
+  qt.placeholder = tab === TARGET ? 'Target baru...' : own ? 'Tambah ke ' + own.title + '...' : 'Catat idea...';
   const notes = inBox(tab);
-  const empty = { idea: 'Taip idea di bawah. Ia disimpan walaupun tiada line.', do: 'Tiada tugas urgent.', plan: 'Tiada rancangan.', delegate: 'Tiada tugas untuk diserah.', deleted: 'Kosong. Nota di sini dipadam selepas ' + KEEP_DAYS + ' hari.', done: 'Belum ada yang siap.' }[tab] || 'Kosong. Taip di bawah untuk tambah.';
+  const empty = { idea: 'Taip idea di bawah. Ia disimpan walaupun tiada line.', do: 'Tiada tugas urgent.', plan: 'Tiada rancangan.', delegate: 'Tiada tugas untuk diserah.', deleted: 'Kosong. Nota di sini dipadam selepas ' + KEEP_DAYS + ' hari.', done: 'Belum ada yang siap.' }[kind(tab)] || 'Kosong. Taip di bawah untuk tambah.';
   $('list').replaceChildren(...(notes.length ? notes.map(card) : [el('p', 'empty', empty)]));
   if (own) { const b = el('button', 'manage', 'Tukar nama, warna atau padam panel'); b.type = 'button'; b.onclick = () => panelMenu(own); $('list').append(b); }
-  if (ANDROID && tab === 'idea' && S.link) { const b = el('button', 'manage', 'Widget skrin utama'); b.type = 'button'; b.onclick = widgetMenu; $('list').append(b); }
+  if (ANDROID && kind(tab) === 'idea' && S.link) { const b = el('button', 'manage', 'Widget skrin utama'); b.type = 'button'; b.onclick = widgetMenu; $('list').append(b); }
   paint();
 }
 function card(n) {
-  const quiet = n.box === 'done' || n.box === 'deleted', late = !quiet && n.due && n.due < day();
-  const c = el('div', 'card' + (quiet ? ' quiet' : '') + (n.box === 'done' ? ' done' : '') + (late && n.box === 'do' ? ' late' : ''));
+  const at = kind(n.box), quiet = at === 'done' || at === 'deleted', late = !quiet && n.due && n.due < day();
+  const c = el('div', 'card' + (quiet ? ' quiet' : '') + (at === 'done' ? ' done' : '') + (late && at === 'do' ? ' late' : '') + (n.box === TARGET ? ' big' : ''));
   if (!quiet) {
     const t = el('button', 'tick'); t.type = 'button'; t.setAttribute('aria-label', 'Tanda siap: ' + heading(n)); t.append(el('i'));
-    t.onclick = () => { if (move(n, 'done')) toast('Siap: ' + heading(n)); };
+    t.onclick = () => { if (move(n, areaOf(boxOf(n)) + 'done')) toast('Siap: ' + heading(n)); };
     c.append(t);
   }
   const m = el('div', 'main'); m.tabIndex = 0; m.setAttribute('role', 'button');
   m.onclick = () => openEdit(n);
   m.onkeydown = e => { if (e.key === 'Enter' && e.target === m) openEdit(n); };
   m.append(el('b', '', heading(n)));
-  if (n.box === 'deleted' && n.deletedAt) {
+  if (at === 'deleted' && n.deletedAt) {
     const left = Math.ceil((new Date(n.deletedAt.replace(' ', 'T')).getTime() + KEEP_DAYS * 864e5 - Date.now()) / 864e5);
     m.append(el('small', '', 'Padam dalam ' + Math.max(1, left) + ' hari'));
-  } else if (n.box === 'done' && n.doneAt) m.append(el('small', '', dueText(n.doneAt.slice(0, 10)).replace(/^Lewat (\d+) hari$/, '$1 hari lepas')));
+  } else if (at === 'done' && n.doneAt) m.append(el('small', '', dueText(n.doneAt.slice(0, 10)).replace(/^Lewat (\d+) hari$/, '$1 hari lepas')));
   if (!quiet) {
     let lines = (n.body || '').split('\n').map(s => s.trim()).filter(s => s.replace(URLS, '').replace(/[•\s]/g, ''));
     if (!(n.title || '').trim()) lines = lines.slice(1);
@@ -225,18 +252,20 @@ function menu(title, parts) {
   $('menu').hidden = false;
 }
 function item(text, f, color, off) { const b = el('button', '', text); b.type = 'button'; if (color) b.style.setProperty('--c', color); b.disabled = !!off; b.onclick = () => { $('menu').hidden = true; f(); }; return b; }
-function moveMenu(n) {
-  const full = inBox('do').length >= DO_LIMIT;
-  const parts = boxes().filter(b => b[0] !== boxOf(n)).map(([k, name, c]) => item(k === 'do' && full ? 'DO (penuh)' : name, () => { if (move(n, k)) { toast('Alih ke ' + name); if (cur) closeEdit(); } }, c, k === 'do' && full));
-  if (n.box === 'deleted' || n.box === 'done') {
+function moveMenu(n, to = areaOf(boxOf(n))) {
+  const full = inBox(to + 'do').length >= DO_LIMIT, other = to ? '' : 'p';
+  const parts = boxes(to).filter(b => b[0] !== boxOf(n)).map(([k, name, c]) => item(kind(k) === 'do' && full ? 'DO (penuh)' : name, () => { if (move(n, k)) { toast('Alih ke ' + name + ' ' + areaName(to) + '.'); if (cur) closeEdit(); } }, c, kind(k) === 'do' && full));
+  parts.push(item('Kotak dalam ' + areaName(other) + '...', () => moveMenu(n, other), AREAS.find(a => a[0] === other)[2]));
+  if (['deleted', 'done'].includes(kind(n.box))) {
     const b = item('Padam kekal', () => menu('Padam "' + heading(n) + '" selama-lamanya?', [el('p', '', 'Nota ini hilang dari phone dan PC, dan tak boleh dipulihkan.'), item('Ya, padam kekal', () => { if (cur) closeEdit(); erase(n); }, '#FF9A9F')]), '#FF9A9F');
     parts.push(b);
   }
-  menu('Alih "' + heading(n).slice(0, 60) + '"', parts);
+  menu('Alih "' + heading(n).slice(0, 60) + '" ke ' + areaName(to), parts);
 }
 function panelMenu(p) {
   const t = el('input'); t.type = 'text'; t.maxLength = 24; t.value = p ? p.title : ''; t.placeholder = 'Nama panel, contoh: VIDEO TASK'; t.setAttribute('aria-label', 'Nama panel'); t.autocomplete = 'off';
-  let color = p && /^#[0-9a-f]{6}$/i.test(p.body) ? p.body : PANEL_COLORS[panels().length % PANEL_COLORS.length][0];
+  const home = p ? areaOf(p.id) : area;
+  let color = p ? colorOf(p) : PANEL_COLORS[panels().length % PANEL_COLORS.length][0];
   const row = el('div', 'colors');
   const paintColors = () => [...row.children].forEach(b => b.setAttribute('aria-pressed', b.dataset.c.toLowerCase() === color.toLowerCase()));
   PANEL_COLORS.forEach(([c, name]) => { const b = el('button'); b.type = 'button'; b.dataset.c = c; b.style.setProperty('--c', c); b.setAttribute('aria-label', name); b.onclick = () => { color = c; paintColors(); }; row.append(b); });
@@ -245,12 +274,12 @@ function panelMenu(p) {
   ok.onclick = () => {
     const name = t.value.trim();
     if (!name) { toast('Tulis nama panel.'); t.focus(); return; }
-    if (boxes().some(b => (!p || b[0] !== p.id) && (b[1].toLowerCase() === name.toLowerCase()))) { toast('Nama itu dah diguna.'); t.focus(); return; }
+    if (boxes(home).some(b => (!p || b[0] !== p.id) && (b[1].toLowerCase() === name.toLowerCase()))) { toast('Nama itu dah diguna.'); t.focus(); return; }
     let n = p && find(p.id);
     if (p && (!n || n.gone)) { $('menu').hidden = true; toast('Panel itu dah dipadam di PC.'); return; }
-    if (!n) { const l = panels(); n = make(name, color, 'panel'); n.pos = l.length ? l[l.length - 1].pos + 1 : 0; }
-    n.title = name; n.body = color;
-    $('menu').hidden = true; tab = n.id; changed(n);
+    if (!n) { const l = panels(); n = make(name, '', 'panel'); n.pos = l.length ? l[l.length - 1].pos + 1 : 0; }
+    n.title = name; n.body = color + (home ? ' p' : '');
+    $('menu').hidden = true; show(n.id); changed(n);
   };
   t.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); ok.click(); } };
   const parts = [t, row, ok];
@@ -258,15 +287,16 @@ function panelMenu(p) {
     const count = inBox(p.id).length;
     menu('Padam panel "' + p.title + '"?', [el('p', '', count ? count + ' nota di dalamnya dipindah ke IDEA, tidak dipadam.' : 'Panel ini kosong.'), item('Ya, padam panel', () => dropPanel(p.id), '#FF9A9F')]);
   }, '#FF9A9F'));
-  menu(p ? 'Ubah panel' : 'Panel baru', parts);
+  menu(p ? 'Ubah panel' : 'Panel baru dalam ' + areaName(home), parts);
   if (!p) t.focus();
 }
 function dropPanel(id) {
   const p = find(id);
   if (!p || p.gone) return;
-  let pos = endPos('idea');
-  for (const n of inBox(id)) { n.box = 'idea'; n.pos = pos++; touch(n); }
-  tab = 'idea';
+  const home = areaOf(id) + 'idea';
+  let pos = endPos(home);
+  for (const n of inBox(id)) { n.box = home; n.pos = pos++; touch(n); }
+  show(home);
   erase(p);
 }
 // The home screen widget is a small Android app of its own. Only that app (named by "package") can receive the code.
@@ -305,7 +335,7 @@ let cur = null, isNew = false;
 function openEdit(n) {
   isNew = !n;
   cur = n || { id: null, title: '', body: '', images: [], due: null };
-  $('ehead').textContent = isNew ? 'Nota baru' : boxName(n);
+  $('ehead').textContent = isNew ? 'Nota baru ' + areaName(area) : boxName(n);
   $('et').value = cur.title || ''; $('eb').value = cur.body || ''; $('ed').value = cur.due || '';
   $('emove').hidden = isNew;
   paintPics(); paintLinks();
@@ -314,7 +344,7 @@ function openEdit(n) {
   if (isNew) $('et').focus();
 }
 // New notes go to IDEA, except while one of the user's own panels is open.
-const homeBox = () => panels().some(p => p.id === tab) ? tab : 'idea';
+const homeBox = () => panels().some(p => p.id === tab) ? tab : area + 'idea';
 function store() {
   if (!cur) return;
   const v = { title: $('et').value.trim(), body: $('eb').value, due: $('ed').value || null };
@@ -333,7 +363,7 @@ function closeEdit(fromBack) {
   $('edit').hidden = true;
   if (n.id) {
     if (!n.title && !(n.body || '').trim() && !n.images.length) erase(n);
-    else { n.body = n.body.trimEnd(); if (isNew) { tab = boxOf(n); toast('Masuk ke ' + boxName(n) + '.'); } save(); render(); }
+    else { n.body = n.body.trimEnd(); if (isNew) { show(boxOf(n)); toast('Masuk ke ' + boxName(n) + '.'); } save(); render(); }
   }
   if (!fromBack && history.state && history.state.edit) history.back();
 }
@@ -407,7 +437,7 @@ $('quick').onsubmit = e => {
   const n = make(title, body, homeBox());
   if (!save()) { S.notes = S.notes.filter(x => x !== n); return; }
   qt.value = ''; localStorage.removeItem('sticky-draf'); grow();
-  tab = boxOf(n); render(); $('list').scrollTop = 0; syncSoon();
+  show(boxOf(n)); render(); $('list').scrollTop = 0; syncSoon();
   toast(navigator.onLine || !S.link ? 'Masuk ke ' + boxName(n) + '.' : 'Disimpan dalam phone. Sync bila ada line.');
 };
 $('full').onclick = () => openEdit(null);
@@ -439,20 +469,29 @@ function fromWidget() {
   if (m[1] === 'n') {
     const n = find(m[2]);
     if (!n || n.gone) { toast('Nota itu belum sampai atau dah dipadam.'); return; }
-    tab = boxOf(n); render(); openEdit(n);
+    show(boxOf(n)); render(); openEdit(n);
   } else {
-    if (boxes().some(b => b[0] === m[2])) tab = m[2];
+    if (AREAS.some(a => boxes(a[0]).some(b => b[0] === m[2]))) show(m[2]);
     render(); qt.focus();
   }
 }
 addEventListener('hashchange', fromWidget);
-const first = !S.link;
+const unpaired = !S.link;
 if (location.hash.startsWith('#k=')) {
   pair(location.hash);
   if (!ios) history.replaceState(null, '', location.pathname);
-  if (first && !installed) menu('Simpan ke skrin utama', [el('p', '', ios ? 'Tekan butang Share di Safari, kemudian "Add to Home Screen". Selepas itu buka Sticky dari skrin utama.' : 'Buka menu ⋮ di Chrome, kemudian "Add to Home screen" atau "Install app". Selepas itu buka Sticky dari skrin utama.'), el('p', '', 'App kemudian boleh dibuka walaupun tiada line.')]);
-} else if (first) linkMenu();
+  if (unpaired && !installed) menu('Simpan ke skrin utama', [el('p', '', ios ? 'Tekan butang Share di Safari, kemudian "Add to Home Screen". Selepas itu buka Sticky dari skrin utama.' : 'Buka menu ⋮ di Chrome, kemudian "Add to Home screen" atau "Install app". Selepas itu buka Sticky dari skrin utama.'), el('p', '', 'App kemudian boleh dibuka walaupun tiada line.')]);
+} else if (unpaired) linkMenu();
 fromWidget();
 sync();
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { });
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => toast('Mod offline tak dapat dihidupkan.'));
+if ('serviceWorker' in navigator) {
+  // A new version takes over by itself, but never while a note, a menu or a picture is open.
+  let newer = false;
+  const refresh = () => { if (newer && !cur && !busy && $('menu').hidden && $('view').hidden) { newer = false; location.reload(); } };
+  if (navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener('controllerchange', () => { newer = true; refresh(); });
+  setInterval(refresh, 3000);
+  navigator.serviceWorker.register('sw.js').then(r => {
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') r.update().catch(() => { }); });
+  }, () => toast('Mod offline tak dapat dihidupkan.'));
+}
